@@ -77,7 +77,7 @@ LOCK_SQL = "SELECT pg_try_advisory_xact_lock(1, 2003) AS ok"  # clé dédiée à
 INSERT_LAST_SIX_FROM_MESURES = """
 WITH
 m AS (
-  SELECT date_trunc('month', now())::date AS m0
+  SELECT (date_trunc('month', now()) - INTERVAL '__DECALAGE__ months')::date AS m0
 ),
 bounds AS (
   SELECT
@@ -252,7 +252,7 @@ WHERE da.mois_debut < t.cutoff;
 # 3) Effacer la fenêtre {M-5 .. M} avant réinsertion
 DELETE_WINDOW_LAST_SIX = """
 WITH
-m AS (SELECT date_trunc('month', now())::date AS m0),
+m AS (SELECT (date_trunc('month', now()) - INTERVAL '__DECALAGE__ months')::date AS m0),
 months AS (
   SELECT generate_series((SELECT m0 FROM m) - INTERVAL '__FENETRE_MOINS_UN__ months',
                          (SELECT m0 FROM m),
@@ -311,17 +311,21 @@ def _setup_logger(name: str) -> logging.Logger:
 
 logger = _setup_logger("etl.annee")
 
-# Nombre de mois recalculés (M-(n-1) .. M). 6 par défaut ; mettre 12 pour recalculer
-# toute la table (ex. après un changement de règle de calcul).
-FENETRE_MOIS = max(1, min(12, int(os.environ.get("ANNEE_FENETRE_MOIS", "6"))))
+# Nombre de mois recalculés (M-(n-1) .. M), 6 au plus (voir ANNEE_DECALAGE_MOIS).
+FENETRE_MOIS = max(1, min(6, int(os.environ.get("ANNEE_FENETRE_MOIS", "6"))))
+# Décale la fenêtre dans le passé (0 = se termine au mois courant). Au-delà de ~6 mois
+# d'un coup, les médianes sur `mesures` dépassent temp_file_limit de Cloud SQL (11 Go) :
+# pour recalculer 12 mois, lancer ANNEE_DECALAGE_MOIS=6 puis le passage normal.
+DECALAGE_MOIS = max(0, min(11, int(os.environ.get("ANNEE_DECALAGE_MOIS", "0"))))
 
 
 def _fenetre(sql: str) -> str:
-    return sql.replace("__FENETRE_MOINS_UN__", str(FENETRE_MOIS - 1))
+    return (sql.replace("__FENETRE_MOINS_UN__", str(FENETRE_MOIS - 1))
+               .replace("__DECALAGE__", str(DECALAGE_MOIS)))
 
 
 def run(engine: sqlalchemy.engine.base.Engine, rebuild: bool = False):
-    logger.info(f"run: start (fenetre {FENETRE_MOIS} mois)")
+    logger.info(f"run: start (fenetre {FENETRE_MOIS} mois, decalage {DECALAGE_MOIS})")
     try:
         with engine.begin() as conn:
             # Timeout court pour éviter l'attente bloquante + TZ cohérente
