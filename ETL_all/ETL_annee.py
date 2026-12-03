@@ -81,44 +81,46 @@ m AS (
 ),
 bounds AS (
   SELECT
-    -- Inclure M-6 pour que LAG() de M-5 ait un précédent
-    (SELECT (SELECT m0 FROM m) - INTERVAL '6 months') AS t_min,
+    (SELECT (SELECT m0 FROM m) - INTERVAL '__FENETRE_MOINS_UN__ months') AS t_min,
     (SELECT (SELECT m0 FROM m) + INTERVAL '1 month')  AS t_max_plus,
-    (SELECT (SELECT m0 FROM m) - INTERVAL '5 months') AS win_start
+    (SELECT (SELECT m0 FROM m) - INTERVAL '__FENETRE_MOINS_UN__ months') AS win_start
 ),
--- Max compteurs par mois/automate (Europe/Paris)
-mm AS (
+-- ===== Volumes & électricité : incréments horaires de mesures_aggregate =====
+-- Même règle que le rapport mensuel (backend.py /rapport/mensuel) : une heure
+-- dont l'incrément dépasse 50 m3 (ou 200 kWh) est une remise à zéro ou un
+-- compteur défaillant -> écartée. Avant : deltas bruts des index de compteurs,
+-- qui comptaient les sauts de compteur (ex. 2022123.0 : 224 M m3 en 7 jours).
+agg_h AS (
   SELECT
-    date_trunc('month', (horodatage AT TIME ZONE 'Europe/Paris'))::date AS mois_debut,
+    date_trunc('month', rounded_timestamp)::date AS mois_debut,
     nom_automate,
-    MAX(compteur_eau_renvoi_m3)   AS renvoi_max,
-    MAX(compteur_eau_adoucie_m3)  AS adoucie_max,
-    MAX(compteur_eau_relevage_m3) AS relevage_max,
-    MAX(compteur_electrique_kwh)  AS elec_max
-  FROM mesures, bounds
-  WHERE horodatage >= bounds.t_min
-    AND horodatage <  bounds.t_max_plus
-  GROUP BY 1,2
+    compteur_eau_renvoi   AS r,
+    compteur_eau_adoucie  AS a,
+    compteur_eau_relevage AS rl,
+    compteur_electrique   AS e
+  FROM mesures_aggregate
+  WHERE rounded_timestamp >= (SELECT win_start FROM bounds)
+    AND rounded_timestamp <  (SELECT t_max_plus FROM bounds)
 ),
--- Deltas via LAG (par automate)
 vols AS (
   SELECT
     mois_debut, nom_automate,
-    GREATEST(renvoi_max   - LAG(renvoi_max)   OVER (PARTITION BY nom_automate ORDER BY mois_debut), 0) AS vol_renvoi_m3,
-    GREATEST(adoucie_max  - LAG(adoucie_max)  OVER (PARTITION BY nom_automate ORDER BY mois_debut), 0) AS vol_adoucie_m3,
-    GREATEST(relevage_max - LAG(relevage_max) OVER (PARTITION BY nom_automate ORDER BY mois_debut), 0) AS vol_relevage_m3,
-    GREATEST(elec_max     - LAG(elec_max)     OVER (PARTITION BY nom_automate ORDER BY mois_debut), 0) AS conso_kwh
-  FROM mm
+    ROUND(COALESCE(SUM(r)  FILTER (WHERE r BETWEEN 0 AND 50 AND a BETWEEN 0 AND 50), 0)::numeric, 2) AS vol_renvoi_m3,
+    ROUND(COALESCE(SUM(a)  FILTER (WHERE r BETWEEN 0 AND 50 AND a BETWEEN 0 AND 50), 0)::numeric, 2) AS vol_adoucie_m3,
+    ROUND(COALESCE(SUM(rl) FILTER (WHERE rl BETWEEN 0 AND 50), 0)::numeric, 2)                     AS vol_relevage_m3,
+    ROUND(COALESCE(SUM(e)  FILTER (WHERE e BETWEEN 0 AND 200), 0)::numeric, 2)                     AS conso_kwh
+  FROM agg_h
+  GROUP BY 1,2
 ),
 -- Désinfection & pH (Europe/Paris)
 desinf_ph AS (
   SELECT
-    date_trunc('month', (horodatage AT TIME ZONE 'Europe/Paris'))::date AS mois_debut,
+    date_trunc('month', horodatage)::date AS mois_debut,
     nom_automate,
-    ROUND(AVG((chlore_mv / 3.0)::numeric), 2)                                          AS taux_desinfection_avg,
-    ROUND((percentile_cont(0.5) WITHIN GROUP (ORDER BY (chlore_mv / 3.0)))::numeric, 2) AS taux_desinfection_med,
-    ROUND(AVG((ph / 100.0)::numeric), 2)                                               AS ph_moyen,
-    ROUND((percentile_cont(0.5) WITHIN GROUP (ORDER BY (ph / 100.0)))::numeric, 2)     AS ph_med
+    ROUND(AVG((CASE WHEN chlore_mv > 0 AND chlore_mv <= 2000 THEN chlore_mv / 3.0 END)::numeric), 2) AS taux_desinfection_avg,
+    ROUND((percentile_cont(0.5) WITHIN GROUP (ORDER BY (CASE WHEN chlore_mv > 0 AND chlore_mv <= 2000 THEN chlore_mv / 3.0 END)))::numeric, 2) AS taux_desinfection_med,
+    ROUND(AVG((CASE WHEN ph BETWEEN 200 AND 1200 THEN ph / 100.0 END)::numeric), 2) AS ph_moyen,
+    ROUND((percentile_cont(0.5) WITHIN GROUP (ORDER BY (CASE WHEN ph BETWEEN 200 AND 1200 THEN ph / 100.0 END)))::numeric, 2) AS ph_med
   FROM mesures, bounds
   WHERE horodatage >= bounds.t_min
     AND horodatage <  bounds.t_max_plus
@@ -127,7 +129,7 @@ desinf_ph AS (
 -- Pressions / Température / Chlore (Europe/Paris)
 press AS (
   SELECT
-    date_trunc('month', (horodatage AT TIME ZONE 'Europe/Paris'))::date AS mois_debut,
+    date_trunc('month', horodatage)::date AS mois_debut,
     nom_automate,
     (ROUND(AVG(pression1_mbar)::numeric))::int AS p1_mbar,
     (ROUND(AVG(pression2_mbar)::numeric))::int AS p2_mbar,
@@ -141,12 +143,12 @@ press AS (
 ),
 temp_chlore AS (
   SELECT
-    date_trunc('month', (horodatage AT TIME ZONE 'Europe/Paris'))::date AS mois_debut,
+    date_trunc('month', horodatage)::date AS mois_debut,
     nom_automate,
-    ROUND((AVG(temperature_deg)::numeric / 10.0), 1)                                           AS temp_moy_c,
-    ROUND(((percentile_cont(0.5) WITHIN GROUP (ORDER BY temperature_deg))::numeric / 10.0), 1) AS temp_med_c,
-    ROUND(AVG(chlore_mv)::numeric, 2)                                                          AS chlore_moy_mg_l,
-    ROUND((percentile_cont(0.5) WITHIN GROUP (ORDER BY chlore_mv))::numeric, 2)                AS chlore_med_mg_l
+    ROUND((AVG(CASE WHEN temperature_deg > 0 AND temperature_deg <= 600 THEN temperature_deg END)::numeric / 10.0), 1) AS temp_moy_c,
+    ROUND(((percentile_cont(0.5) WITHIN GROUP (ORDER BY CASE WHEN temperature_deg > 0 AND temperature_deg <= 600 THEN temperature_deg END))::numeric / 10.0), 1) AS temp_med_c,
+    ROUND(AVG(CASE WHEN chlore_mv > 0 AND chlore_mv <= 2000 THEN chlore_mv END)::numeric, 2) AS chlore_moy_mg_l,  -- redox mV (nom historique)
+    ROUND((percentile_cont(0.5) WITHIN GROUP (ORDER BY CASE WHEN chlore_mv > 0 AND chlore_mv <= 2000 THEN chlore_mv END))::numeric, 2) AS chlore_med_mg_l
   FROM mesures, bounds
   WHERE horodatage >= bounds.t_min
     AND horodatage <  bounds.t_max_plus
@@ -155,12 +157,12 @@ temp_chlore AS (
 -- Conductivites & hauteurs cuves (Europe/Paris)
 cond_cuve AS (
   SELECT
-    date_trunc('month', (horodatage AT TIME ZONE 'Europe/Paris'))::date AS mois_debut,
+    date_trunc('month', horodatage)::date AS mois_debut,
     nom_automate,
-    ROUND(AVG(conductivite_traitement)::numeric, 2)                                          AS cond_traitement_moy,
-    ROUND((percentile_cont(0.5) WITHIN GROUP (ORDER BY conductivite_traitement))::numeric, 2) AS cond_traitement_med,
-    ROUND(AVG(conductivite_renvoi)::numeric, 2)                                              AS cond_renvoi_moy,
-    ROUND((percentile_cont(0.5) WITHIN GROUP (ORDER BY conductivite_renvoi))::numeric, 2)    AS cond_renvoi_med,
+    ROUND(AVG(CASE WHEN conductivite_traitement > 0 THEN conductivite_traitement END)::numeric, 2) AS cond_traitement_moy,
+    ROUND((percentile_cont(0.5) WITHIN GROUP (ORDER BY CASE WHEN conductivite_traitement > 0 THEN conductivite_traitement END))::numeric, 2) AS cond_traitement_med,
+    ROUND(AVG(CASE WHEN conductivite_renvoi > 0 THEN conductivite_renvoi END)::numeric, 2) AS cond_renvoi_moy,
+    ROUND((percentile_cont(0.5) WITHIN GROUP (ORDER BY CASE WHEN conductivite_renvoi > 0 THEN conductivite_renvoi END))::numeric, 2) AS cond_renvoi_med,
     ROUND(AVG(hauteur_cuve_traitement_pc)::numeric, 2)                                       AS hauteur_cuve_traitement_moy_pc,
     ROUND((percentile_cont(0.5) WITHIN GROUP (ORDER BY hauteur_cuve_traitement_pc))::numeric, 2) AS hauteur_cuve_traitement_med_pc,
     ROUND(AVG(hauteur_cuve_disconnection_pc)::numeric, 2)                                    AS hauteur_cuve_disconnection_moy_pc,
@@ -252,7 +254,7 @@ DELETE_WINDOW_LAST_SIX = """
 WITH
 m AS (SELECT date_trunc('month', now())::date AS m0),
 months AS (
-  SELECT generate_series((SELECT m0 FROM m) - INTERVAL '5 months',
+  SELECT generate_series((SELECT m0 FROM m) - INTERVAL '__FENETRE_MOINS_UN__ months',
                          (SELECT m0 FROM m),
                          '1 month')::date AS mois_debut
 )
@@ -309,8 +311,17 @@ def _setup_logger(name: str) -> logging.Logger:
 
 logger = _setup_logger("etl.annee")
 
+# Nombre de mois recalculés (M-(n-1) .. M). 6 par défaut ; mettre 12 pour recalculer
+# toute la table (ex. après un changement de règle de calcul).
+FENETRE_MOIS = max(1, min(12, int(os.environ.get("ANNEE_FENETRE_MOIS", "6"))))
+
+
+def _fenetre(sql: str) -> str:
+    return sql.replace("__FENETRE_MOINS_UN__", str(FENETRE_MOIS - 1))
+
+
 def run(engine: sqlalchemy.engine.base.Engine, rebuild: bool = False):
-    logger.info("run: start")
+    logger.info(f"run: start (fenetre {FENETRE_MOIS} mois)")
     try:
         with engine.begin() as conn:
             # Timeout court pour éviter l'attente bloquante + TZ cohérente
@@ -330,9 +341,9 @@ def run(engine: sqlalchemy.engine.base.Engine, rebuild: bool = False):
                 conn.execute(text("TRUNCATE donnees_annees"))
             else:
                 # 1) Efface {M-5 .. M} puis insère les calculs depuis mesures
-                res = conn.execute(text(DELETE_WINDOW_LAST_SIX))
+                res = conn.execute(text(_fenetre(DELETE_WINDOW_LAST_SIX)))
                 logger.info(f"delete_window_last_six.rowcount={res.rowcount}")
-            res = conn.execute(text(INSERT_LAST_SIX_FROM_MESURES))
+            res = conn.execute(text(_fenetre(INSERT_LAST_SIX_FROM_MESURES)))
             logger.info(f"insert_last_six_from_mesures.rowcount={res.rowcount}")
             # 2) Purge au-delà de 12 mois glissants
             res = conn.execute(text(DELETE_KEEP_LAST12))

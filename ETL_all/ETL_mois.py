@@ -98,37 +98,32 @@ bounds AS (
     (SELECT (semaine_debut + INTERVAL '1 week') FROM weeks ORDER BY semaine_debut DESC LIMIT 1) AS t_max_plus
 ),
 
--- ===== Compteurs : max/sem puis deltas (depuis mesures) =====
-w_mesures AS (
+-- ===== Volumes & électricité : incréments horaires de mesures_aggregate =====
+-- Même règle que le rapport mensuel (backend.py /rapport/mensuel) : une heure
+-- dont l'incrément dépasse 50 m3 (ou 200 kWh) est une remise à zéro ou un
+-- compteur défaillant -> écartée. Avant : deltas bruts des index de compteurs,
+-- qui comptaient les sauts de compteur (ex. 2022123.0 : 224 M m3 en 7 jours).
+agg_h AS (
   SELECT
-    date_trunc('week', horodatage)::date AS semaine_debut,
+    date_trunc('week', rounded_timestamp)::date AS semaine_debut,
     nom_automate,
-    compteur_eau_renvoi_m3   AS renvoi,
-    compteur_eau_adoucie_m3  AS adoucie,
-    compteur_eau_relevage_m3 AS relevage,
-    compteur_electrique_kwh  AS elec
-  FROM mesures, bounds
-  WHERE horodatage >= bounds.t_min
-    AND horodatage <  bounds.t_max_plus
-),
-weekly_max AS (
-  SELECT
-    semaine_debut, nom_automate,
-    MAX(renvoi)   AS renvoi_max,
-    MAX(adoucie)  AS adoucie_max,
-    MAX(relevage) AS relevage_max,
-    MAX(elec)     AS elec_max
-  FROM w_mesures
-  GROUP BY 1,2
+    compteur_eau_renvoi   AS r,
+    compteur_eau_adoucie  AS a,
+    compteur_eau_relevage AS rl,
+    compteur_electrique   AS e
+  FROM mesures_aggregate
+  WHERE rounded_timestamp >= (SELECT t_min FROM bounds)
+    AND rounded_timestamp <  (SELECT t_max_plus FROM bounds)
 ),
 vols AS (
   SELECT
     semaine_debut, nom_automate,
-    GREATEST(renvoi_max   - LAG(renvoi_max)   OVER (PARTITION BY nom_automate ORDER BY semaine_debut), 0) AS vol_renvoi_m3,
-    GREATEST(adoucie_max  - LAG(adoucie_max)  OVER (PARTITION BY nom_automate ORDER BY semaine_debut), 0) AS vol_adoucie_m3,
-    GREATEST(relevage_max - LAG(relevage_max) OVER (PARTITION BY nom_automate ORDER BY semaine_debut), 0) AS vol_relevage_m3,
-    GREATEST(elec_max     - LAG(elec_max)     OVER (PARTITION BY nom_automate ORDER BY semaine_debut), 0) AS conso_kwh
-  FROM weekly_max
+    ROUND(COALESCE(SUM(r)  FILTER (WHERE r BETWEEN 0 AND 50 AND a BETWEEN 0 AND 50), 0)::numeric, 2) AS vol_renvoi_m3,
+    ROUND(COALESCE(SUM(a)  FILTER (WHERE r BETWEEN 0 AND 50 AND a BETWEEN 0 AND 50), 0)::numeric, 2) AS vol_adoucie_m3,
+    ROUND(COALESCE(SUM(rl) FILTER (WHERE rl BETWEEN 0 AND 50), 0)::numeric, 2)                     AS vol_relevage_m3,
+    ROUND(COALESCE(SUM(e)  FILTER (WHERE e BETWEEN 0 AND 200), 0)::numeric, 2)                     AS conso_kwh
+  FROM agg_h
+  GROUP BY 1,2
 ),
 
 -- ===== Désinfection & pH (RESTE sur mesures) =====
@@ -136,8 +131,8 @@ w_mes AS (
   SELECT
     date_trunc('week', horodatage)::date AS semaine_debut,
     nom_automate,
-    (chlore_mv / 3.0)::numeric AS desinf,
-    (ph / 100.0)::numeric      AS ph_val
+    (CASE WHEN chlore_mv > 0 AND chlore_mv <= 2000 THEN chlore_mv / 3.0 END)::numeric AS desinf,
+    (CASE WHEN ph BETWEEN 200 AND 1200 THEN ph / 100.0 END)::numeric AS ph_val
   FROM mesures, bounds
   WHERE horodatage >= bounds.t_min
     AND horodatage <  bounds.t_max_plus
@@ -159,8 +154,8 @@ w_mesures_ptc AS (
     date_trunc('week', horodatage)::date AS semaine_debut,
     nom_automate,
     pression1_mbar, pression2_mbar, pression3_mbar, pression4_mbar, pression5_mbar,
-    temperature_deg,  -- dixièmes °C
-    chlore_mv         -- mg/L
+    CASE WHEN temperature_deg > 0 AND temperature_deg <= 600 THEN temperature_deg END AS temperature_deg,  -- dixièmes °C, 0..60 C
+    CASE WHEN chlore_mv > 0 AND chlore_mv <= 2000 THEN chlore_mv END AS chlore_mv  -- potentiel redox en mV (PAS des mg/L)
   FROM mesures, bounds
   WHERE horodatage >= bounds.t_min
     AND horodatage <  bounds.t_max_plus
@@ -192,10 +187,10 @@ cond_cuve AS (
   SELECT
     date_trunc('week', horodatage)::date AS semaine_debut,
     nom_automate,
-    ROUND(AVG(conductivite_traitement)::numeric, 2)                                          AS cond_traitement_moy,
-    ROUND((percentile_cont(0.5) WITHIN GROUP (ORDER BY conductivite_traitement))::numeric, 2) AS cond_traitement_med,
-    ROUND(AVG(conductivite_renvoi)::numeric, 2)                                              AS cond_renvoi_moy,
-    ROUND((percentile_cont(0.5) WITHIN GROUP (ORDER BY conductivite_renvoi))::numeric, 2)    AS cond_renvoi_med,
+    ROUND(AVG(CASE WHEN conductivite_traitement > 0 THEN conductivite_traitement END)::numeric, 2) AS cond_traitement_moy,
+    ROUND((percentile_cont(0.5) WITHIN GROUP (ORDER BY CASE WHEN conductivite_traitement > 0 THEN conductivite_traitement END))::numeric, 2) AS cond_traitement_med,
+    ROUND(AVG(CASE WHEN conductivite_renvoi > 0 THEN conductivite_renvoi END)::numeric, 2) AS cond_renvoi_moy,
+    ROUND((percentile_cont(0.5) WITHIN GROUP (ORDER BY CASE WHEN conductivite_renvoi > 0 THEN conductivite_renvoi END))::numeric, 2) AS cond_renvoi_med,
     ROUND(AVG(hauteur_cuve_traitement_pc)::numeric, 2)                                       AS hauteur_cuve_traitement_moy_pc,
     ROUND((percentile_cont(0.5) WITHIN GROUP (ORDER BY hauteur_cuve_traitement_pc))::numeric, 2) AS hauteur_cuve_traitement_med_pc,
     ROUND(AVG(hauteur_cuve_disconnection_pc)::numeric, 2)                                    AS hauteur_cuve_disconnection_moy_pc,
