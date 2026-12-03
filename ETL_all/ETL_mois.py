@@ -2,6 +2,7 @@
 # Python 3.10+ | SQLAlchemy + pg8000
 # Connexion directe à la DB (IP publique)
 
+import os
 import argparse
 import pg8000
 import sqlalchemy
@@ -341,7 +342,7 @@ def _setup_logger(name: str) -> logging.Logger:
     if logger.handlers:
         return logger
     logger.setLevel(logging.INFO)
-    fh = logging.FileHandler("/root/etl_logs.jsonl", encoding="utf-8")
+    fh = logging.FileHandler(os.environ.get("ETL_LOG_FILE", "/logs/etl_logs.jsonl"), encoding="utf-8")
     fh.setFormatter(JsonFormatter())
     logger.addHandler(fh)
     return logger
@@ -350,10 +351,10 @@ logger = _setup_logger("etl.mois")
 
 def connect_with_connector() -> sqlalchemy.engine.base.Engine:
     """Connexion directe à Cloud SQL via IP publique (IP déjà autorisée)."""
-    db_user = "romain"
-    db_pass = "Lzl?h<P@zxle6xuL"
-    db_name = "EaukeyCloudSQLv1"
-    db_host = "35.241.253.254"
+    db_user = os.environ["DB_USER"]
+    db_pass = os.environ["DB_PASSWORD"]
+    db_name = os.environ.get("DB_NAME", "EaukeyCloudSQLv1")
+    db_host = os.environ["DB_HOST"]
 
     url = URL.create(
         drivername="postgresql+pg8000",

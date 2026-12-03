@@ -11,6 +11,7 @@
 #   - co2/cov/mes : colonnes creees des maintenant (capteurs futurs -> 0)
 #   - seuls les automates qui remontent des grandeurs AIR sont agreges
 
+import os
 import argparse
 import sqlalchemy
 from sqlalchemy import text
@@ -318,7 +319,7 @@ def _setup_logger(name: str) -> logging.Logger:
     if logger.handlers:
         return logger
     logger.setLevel(logging.INFO)
-    fh = logging.FileHandler("/root/etl_logs.jsonl", encoding="utf-8")
+    fh = logging.FileHandler(os.environ.get("ETL_LOG_FILE", "/logs/etl_logs.jsonl"), encoding="utf-8")
     fh.setFormatter(JsonFormatter())
     logger.addHandler(fh)
     return logger
@@ -327,10 +328,10 @@ logger = _setup_logger("etl.mois_air")
 
 def connect_with_connector() -> sqlalchemy.engine.base.Engine:
     """Connexion directe a Cloud SQL via IP publique (IP deja autorisee)."""
-    db_user = "romain"
-    db_pass = "Lzl?h<P@zxle6xuL"
-    db_name = "EaukeyCloudSQLv1"
-    db_host = "35.241.253.254"
+    db_user = os.environ["DB_USER"]
+    db_pass = os.environ["DB_PASSWORD"]
+    db_name = os.environ.get("DB_NAME", "EaukeyCloudSQLv1")
+    db_host = os.environ["DB_HOST"]
 
     url = URL.create(
         drivername="postgresql+pg8000",
