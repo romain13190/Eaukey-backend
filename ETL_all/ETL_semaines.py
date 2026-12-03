@@ -2,6 +2,7 @@
 # Python 3.10+ | SQLAlchemy + pg8000 | Connexion directe
 # Lance:  python /root/etl_donnees_semaine_safe.py
 
+import os
 import argparse
 import sqlalchemy
 from sqlalchemy import text
@@ -96,33 +97,38 @@ w_mesures AS (
     compteur_eau_renvoi_m3,
     compteur_eau_adoucie_m3,
     compteur_eau_relevage_m3,
-    ph / 100.0      AS ph_val,
-    chlore_mv / 3.0 AS taux_desinf
+    CASE WHEN ph BETWEEN 200 AND 1200 THEN ph / 100.0 END AS ph_val,          -- pH 2..12, sinon sonde absente/HS
+    CASE WHEN chlore_mv > 0 AND chlore_mv <= 2000 THEN chlore_mv / 3.0 END AS taux_desinf  -- redox 0..2000 mV
   FROM mesures
   WHERE horodatage >= (SELECT d FROM today) - INTERVAL '7 days'
     AND horodatage <  (SELECT d FROM today)
 ),
 
-deltas_mesures AS (
+-- ===== Volumes & électricité : incréments horaires de mesures_aggregate =====
+-- Même règle que le rapport mensuel (backend.py /rapport/mensuel) : une heure
+-- dont l'incrément dépasse 50 m3 (ou 200 kWh) est une remise à zéro ou un
+-- compteur défaillant -> écartée. Avant : deltas bruts des index de compteurs,
+-- qui comptaient les sauts de compteur (ex. 2022123.0 : 224 M m3 en 7 jours).
+agg_h AS (
   SELECT
-    date_trunc('day', horodatage)::date AS jour,
+    rounded_timestamp::date AS jour,
     nom_automate,
-    GREATEST(compteur_eau_renvoi_m3
-             - LAG(compteur_eau_renvoi_m3) OVER (PARTITION BY nom_automate ORDER BY horodatage), 0) AS d_renvoi,
-    GREATEST(compteur_eau_adoucie_m3
-             - LAG(compteur_eau_adoucie_m3) OVER (PARTITION BY nom_automate ORDER BY horodatage), 0) AS d_adoucie,
-    GREATEST(compteur_eau_relevage_m3
-             - LAG(compteur_eau_relevage_m3) OVER (PARTITION BY nom_automate ORDER BY horodatage), 0) AS d_relevage
-  FROM w_mesures
+    compteur_eau_renvoi   AS r,
+    compteur_eau_adoucie  AS a,
+    compteur_eau_relevage AS rl,
+    compteur_electrique   AS e
+  FROM mesures_aggregate
+  WHERE rounded_timestamp >= (SELECT d FROM today) - INTERVAL '7 days'
+    AND rounded_timestamp <  (SELECT d FROM today)
 ),
-
-vols_jour AS (
+vols AS (
   SELECT
     jour, nom_automate,
-    ROUND(SUM(d_renvoi)::numeric,   2) AS vol_renvoi_m3,
-    ROUND(SUM(d_adoucie)::numeric,  2) AS vol_adoucie_m3,
-    ROUND(SUM(d_relevage)::numeric, 2) AS vol_relevage_m3
-  FROM deltas_mesures
+    ROUND(COALESCE(SUM(r)  FILTER (WHERE r BETWEEN 0 AND 50 AND a BETWEEN 0 AND 50), 0)::numeric, 2) AS vol_renvoi_m3,
+    ROUND(COALESCE(SUM(a)  FILTER (WHERE r BETWEEN 0 AND 50 AND a BETWEEN 0 AND 50), 0)::numeric, 2) AS vol_adoucie_m3,
+    ROUND(COALESCE(SUM(rl) FILTER (WHERE rl BETWEEN 0 AND 50), 0)::numeric, 2)                     AS vol_relevage_m3,
+    ROUND(COALESCE(SUM(e)  FILTER (WHERE e BETWEEN 0 AND 200), 0)::numeric, 2)                     AS conso_kwh
+  FROM agg_h
   GROUP BY 1,2
 ),
 
@@ -150,9 +156,8 @@ w_moy AS (
     horodatage,
     nom_automate,
     pression1_mbar, pression2_mbar, pression3_mbar, pression4_mbar, pression5_mbar,
-    temperature_deg,
-    chlore_mv,
-    compteur_electrique_kwh
+    CASE WHEN temperature_deg > 0 AND temperature_deg <= 600 THEN temperature_deg END AS temperature_deg,  -- 0..60 C
+    CASE WHEN chlore_mv > 0 AND chlore_mv <= 2000 THEN chlore_mv END AS chlore_mv
   FROM mesures
   WHERE horodatage >= (SELECT d FROM today) - INTERVAL '7 days'
     AND horodatage <  (SELECT d FROM today)
@@ -189,32 +194,15 @@ chlore_moy_jour AS (
   GROUP BY 1,2
 ),
 
-elec_deltas AS (
-  SELECT
-    date_trunc('day', horodatage)::date AS jour,
-    nom_automate,
-    GREATEST(compteur_electrique_kwh
-             - LAG(compteur_electrique_kwh) OVER (PARTITION BY nom_automate ORDER BY horodatage), 0) AS d_kwh
-  FROM w_moy
-),
-
-elec_jour AS (
-  SELECT
-    jour, nom_automate,
-    ROUND(SUM(d_kwh)::numeric, 2) AS conso_kwh
-  FROM elec_deltas
-  GROUP BY 1,2
-),
-
 -- ===== Conductivites & hauteurs cuves (depuis mesures) =====
 cond_cuve_jour AS (
   SELECT
     date_trunc('day', horodatage)::date AS jour,
     nom_automate,
-    ROUND(AVG(conductivite_traitement)::numeric, 2)                                          AS cond_traitement_moy,
-    ROUND((percentile_cont(0.5) WITHIN GROUP (ORDER BY conductivite_traitement))::numeric, 2) AS cond_traitement_med,
-    ROUND(AVG(conductivite_renvoi)::numeric, 2)                                              AS cond_renvoi_moy,
-    ROUND((percentile_cont(0.5) WITHIN GROUP (ORDER BY conductivite_renvoi))::numeric, 2)    AS cond_renvoi_med,
+    ROUND(AVG(CASE WHEN conductivite_traitement > 0 THEN conductivite_traitement END)::numeric, 2) AS cond_traitement_moy,
+    ROUND((percentile_cont(0.5) WITHIN GROUP (ORDER BY CASE WHEN conductivite_traitement > 0 THEN conductivite_traitement END))::numeric, 2) AS cond_traitement_med,
+    ROUND(AVG(CASE WHEN conductivite_renvoi > 0 THEN conductivite_renvoi END)::numeric, 2) AS cond_renvoi_moy,
+    ROUND((percentile_cont(0.5) WITHIN GROUP (ORDER BY CASE WHEN conductivite_renvoi > 0 THEN conductivite_renvoi END))::numeric, 2) AS cond_renvoi_med,
     ROUND(AVG(hauteur_cuve_traitement_pc)::numeric, 2)                                       AS hauteur_cuve_traitement_moy_pc,
     ROUND((percentile_cont(0.5) WITHIN GROUP (ORDER BY hauteur_cuve_traitement_pc))::numeric, 2) AS hauteur_cuve_traitement_med_pc,
     ROUND(AVG(hauteur_cuve_disconnection_pc)::numeric, 2)                                    AS hauteur_cuve_disconnection_moy_pc,
@@ -256,7 +244,7 @@ final AS (
 
     ph.ph_moyen,
 
-    GREATEST(e.conso_kwh, 0) AS conso_kwh,
+    GREATEST(COALESCE(v.conso_kwh, 0), 0) AS conso_kwh,
 
     cc.cond_traitement_moy,
     cc.cond_traitement_med,
@@ -267,13 +255,12 @@ final AS (
     cc.hauteur_cuve_disconnection_moy_pc,
     cc.hauteur_cuve_disconnection_med_pc
   FROM grid g
-  LEFT JOIN vols_jour       v  ON (v.jour,  v.nom_automate)  = (g.jour, g.nom_automate)
+  LEFT JOIN vols            v  ON (v.jour,  v.nom_automate)  = (g.jour, g.nom_automate)
   LEFT JOIN desinf_jour     d  ON (d.jour,  d.nom_automate)  = (g.jour, g.nom_automate)
   LEFT JOIN press_jour      p  ON (p.jour,  p.nom_automate)  = (g.jour, g.nom_automate)
   LEFT JOIN temp_jour       t  ON (t.jour,  t.nom_automate)  = (g.jour, g.nom_automate)
   LEFT JOIN chlore_moy_jour c  ON (c.jour,  c.nom_automate)  = (g.jour, g.nom_automate)
   LEFT JOIN ph_jour         ph ON (ph.jour, ph.nom_automate) = (g.jour, g.nom_automate)
-  LEFT JOIN elec_jour       e  ON (e.jour,  e.nom_automate)  = (g.jour, g.nom_automate)
   LEFT JOIN cond_cuve_jour  cc ON (cc.jour, cc.nom_automate) = (g.jour, g.nom_automate)
 )
 
@@ -373,7 +360,7 @@ def _setup_logger(name: str) -> logging.Logger:
     if logger.handlers:
         return logger
     logger.setLevel(logging.INFO)
-    fh = logging.FileHandler("/root/etl_logs.jsonl", encoding="utf-8")
+    fh = logging.FileHandler(os.environ.get("ETL_LOG_FILE", "/logs/etl_logs.jsonl"), encoding="utf-8")
     fh.setFormatter(JsonFormatter())
     logger.addHandler(fh)
     return logger
@@ -382,10 +369,10 @@ logger = _setup_logger("etl.semaines")
 
 def connect_with_connector() -> sqlalchemy.engine.base.Engine:
     """Connexion directe à Cloud SQL via IP publique (IP déjà autorisée)."""
-    db_user = "romain"
-    db_pass = "Lzl?h<P@zxle6xuL"
-    db_name = "EaukeyCloudSQLv1"
-    db_host = "35.241.253.254"
+    db_user = os.environ["DB_USER"]
+    db_pass = os.environ["DB_PASSWORD"]
+    db_name = os.environ.get("DB_NAME", "EaukeyCloudSQLv1")
+    db_host = os.environ["DB_HOST"]
 
     url = URL.create(
         drivername="postgresql+pg8000",
