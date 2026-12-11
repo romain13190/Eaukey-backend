@@ -72,7 +72,8 @@ with psycopg.connect(DSN, autocommit=True) as c:
         ('M3', 'multi', 'Aix'),
         ('M4', ' Multi ', 'Nîmes'),
         ('M5', 'multi', 'Avignon'),
-        ('R1', 'rival', 'Secretville');
+        ('R1', 'rival', 'Secretville'),
+        ('A1', 'ancien', 'Lyon');
     """)
     for nom in ("008_sav_fiches.sql", "009_chat_agent.sql", "012_chat_boite_reception.sql", "013_canaux.sql",
                 "014_agent_pannes_fiches.sql"):
@@ -128,6 +129,8 @@ with psycopg.connect(DSN, autocommit=True) as c:
             m = (mois - dt.timedelta(days=28 * i)).replace(day=1)
             cur.execute("INSERT INTO donnees_annees VALUES (%s,'S1',%s,%s,%s,%s)", (m, 400 + i, 100, 0.75, 2800))
             cur.execute("INSERT INTO donnees_annees VALUES (%s,'R1',%s,%s,%s,%s)", (m, 9999, 1, 0.99, 77777))
+        cur.execute("INSERT INTO donnees_annees VALUES (%s,'A1',100,20,0.8,500)",
+                    ((MAINTENANT - dt.timedelta(days=70)).date().replace(day=1),))
         cur.execute("INSERT INTO pannes (client, lieu, nom_automate, panne, probleme, date_debut) VALUES "
                     "('solo','Toulon','S1','Pompe renvoi','Débit faible', now() - interval '3 days'),"
                     "('rival','Secretville','R1','Fuite secrète','Zorglub', now() - interval '1 day')")
@@ -214,6 +217,10 @@ inval = backend._etat_capteurs_invalides(m3)
 check("pH" in inval and m3["maintenant"].get("ph") is None, f"test_capteurs_invalides : pH masqué ({inval})")
 check(not any(c.startswith("pH hors plage") for c in backend._etat_constats(m3)),
       "pH invalide : pas de constat « hors plage » tiré d'une sonde HS")
+a1 = backend._etat_donnees_client("ancien")[0]
+mois_a1 = (MAINTENANT - dt.timedelta(days=70)).strftime("%m/%Y")
+check(a1["maintenant"] is None and any("plus de 30 jours" in c and mois_a1 in c for c in backend._etat_constats(a1)),
+      "station muette depuis plus de 30 jours : dernier mois avec des données indiqué")
 d_vide = backend._etat_donnees_client("vide")
 check(d_vide == [], "client sans station : liste vide")
 

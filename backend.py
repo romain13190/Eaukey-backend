@@ -8372,7 +8372,8 @@ def _etat_maintenant(noms: list, depuis: dt.datetime):
     return {
         "horodatage": r[0], "ph": ph, "redox": redox, "temperature": temp,
         "p1": pos(r[4]), "p4": pos(r[5]), "p5": pos(r[6]),
-        "cuve_traitement": pos(r[7]), "cuve_disconnexion": pos(r[8]),
+        "cuve_traitement": min(pos(r[7]), 100.0) if pos(r[7]) is not None else None,
+        "cuve_disconnexion": min(pos(r[8]), 100.0) if pos(r[8]) is not None else None,
         "cond_traitement": pos(r[9]), "cond_renvoi": pos(r[10]),
         "_bruts": brut,
     }
@@ -8489,7 +8490,7 @@ def _etat_partie(nom: str, fn, *args, defaut=None):
         return fn(*args)
     except Exception as e:  # noqa: BLE001
         _ETAT_LOGGER.warning("État des stations, partie %s indisponible : %s", nom, e)
-        return {} if defaut is None else defaut
+        return defaut
 
 
 def _etat_donnees_client(client_id: str) -> list:
@@ -8507,8 +8508,8 @@ def _etat_donnees_client(client_id: str) -> list:
     maintenant = _rapport_maintenant()
     horaire = _etat_horaire(stations, maintenant)
     agregats = _rapport_agregats(stations, maintenant - dt.timedelta(days=30), maintenant)
-    m12 = _etat_partie("12 mois", _etat_m12, stations, maintenant)
-    pannes = _etat_partie("pannes", _etat_pannes, stations, maintenant)
+    m12 = _etat_partie("12 mois", _etat_m12, stations, maintenant, defaut={})
+    pannes = _etat_partie("pannes", _etat_pannes, stations, maintenant, defaut={})
     out = []
     for s in stations:
         noms = sorted({s["nom"], *s["bruts"]})
@@ -8594,7 +8595,10 @@ def _etat_constats(st: dict) -> list:
             out.append(f"Station muette : aucune mesure reçue depuis le {dep:%d/%m à %Hh} "
                        f"({_etat_duree(dep, ref)}). Aucune valeur actuelle connue.")
         else:
-            out.append("Station muette : aucune mesure reçue sur les 30 derniers jours. Aucune valeur actuelle connue.")
+            mois = [r["mois"] for r in st.get("m12") or []]
+            dernier = f" (dernier mois avec des données : {max(mois):%m/%Y})" if mois else ""
+            out.append(f"Station muette : aucune mesure reçue depuis plus de 30 jours{dernier}. "
+                       "Aucune valeur actuelle connue.")
     for p in ("p4", "p5"):
         v48, v30 = h.get(f"{p}_48"), h.get(f"{p}_30")
         if v48 and v30 and v48 > _ETAT_DERIVE_RATIO * v30:
@@ -8673,7 +8677,7 @@ def _etat_texte_station(st: dict) -> str:
     if h.get("redox_min48") is not None:
         t48.append(f"redox {_fr_nombre(h['redox_min48'])}–{_fr_nombre(h['redox_max48'])} mV")
     if h.get("cuve_disc_min48") is not None:
-        t48.append(f"cuve disconnexion min {_fr_nombre(h['cuve_disc_min48'])} %")
+        t48.append(f"cuve disconnexion min {_fr_nombre(min(h['cuve_disc_min48'], 100.0))} %")
     if t48:
         lignes.append("  48 h : " + " · ".join(t48))
     if j.get("heures"):
@@ -8689,7 +8693,8 @@ def _etat_texte_station(st: dict) -> str:
     if st["m12"]:
         mois = []
         for r in st["m12"][-12:]:
-            txt = f"{r['mois']:%m/%Y} {_fr_nombre(r['renvoi'])} m³"
+            en_cours = (r["mois"].year, r["mois"].month) == (ref.year, ref.month)
+            txt = f"{r['mois']:%m/%Y}{' (mois en cours)' if en_cours else ''} {_fr_nombre(r['renvoi'])} m³"
             if r["taux"] is not None and r["adoucie"]:
                 txt += f" ({_fr_nombre(100 * r['taux'])} %)"
             mois.append(txt)
@@ -8740,7 +8745,7 @@ def _etat_bloc_client(client_id: str, question: str) -> str:
     parties.extend(_etat_texte_station(s) for s in detail)
     if autres:
         parties.append("Autres stations du client (résumé) :\n" + "\n".join(_etat_resume_station(s) for s in autres))
-    parc = _etat_partie("repères parc", _etat_reperes_parc)
+    parc = _etat_partie("repères parc", _etat_reperes_parc, defaut={})
     if parc.get("kwh_m3_median") is not None or parc.get("taux_recyclage_median") is not None:
         rep = []
         if parc.get("kwh_m3_median") is not None:
