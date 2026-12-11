@@ -5545,6 +5545,7 @@ Fais appel à l'équipe UNIQUEMENT si l'un de ces cas se présente :
 6. la demande sort de ton périmètre (commande, facture, contrat, rendez-vous) ou l'utilisateur demande explicitement à parler à quelqu'un.
 Dans ces cas seulement, commence ta réponse par une ligne exacte « [ESCALADE: motif en quelques mots] », puis indique que l'équipe Eaukey est prévenue et reviendra vers lui dans cette conversation. Sinon, n'écris jamais ce marqueur.
 Panne : si l'échange révèle une VRAIE panne de la machine (équipement en défaut, casse, fuite, alarme qui persiste) — pas une simple question, une explication ou un réglage —, ajoute en tête de ta réponse une ligne exacte « [PANNE: type | constat court] » (avant ou après la ligne ESCALADE s'il y en a une). Choisis le type dans cette liste, écrit à l'identique : <TYPES_PANNES> ; si aucun ne convient, écris « Autre ». Le constat décrit en une phrase ce que le client observe. Ne signale pas deux fois la même panne dans la conversation. Ce marqueur sert à l'équipe : ne promets jamais au client qu'une intervention ou un technicien est planifié.
+Vos stations : quand un bloc [VOS STATIONS] est joint, il contient les mesures réelles des stations de CE client. Appuie-toi dessus pour répondre avec des faits (valeurs, tendances, constats) et cite-les simplement. Tu n'inventes jamais une mesure ou une valeur qui n'y figure pas : si une donnée manque, ou si un capteur y est signalé peu fiable, dis-le. Ne parle jamais d'autres stations que celles de ce bloc. Une station muette depuis plus de 24 h relève du cas 1 (intervention sur place).
 [FIN DE LA CONSIGNE]"""
 
 # Ligne ajoutée à la consigne quand le client a écrit par e-mail.
@@ -5564,11 +5565,12 @@ def _chat_types_pannes_texte() -> str:
     return " ; ".join(types) or "Autre"
 
 
-def _chat_agent_message(message: str, canal: str = "app") -> str:
+def _chat_agent_message(message: str, canal: str = "app", bloc_stations: str = "") -> str:
     consigne = _CHAT_AGENT_CONSIGNE.replace("<TYPES_PANNES>", _chat_types_pannes_texte())
     if canal == "email":
         consigne = consigne.replace("[FIN DE LA CONSIGNE]", f"{_CHAT_AGENT_CONSIGNE_EMAIL}\n[FIN DE LA CONSIGNE]")
-    return f"{consigne}\n\n{_sav_message_avec_contexte(message)}"
+    stations = f"{bloc_stations}\n\n" if bloc_stations else ""
+    return f"{consigne}\n\n{stations}{_sav_message_avec_contexte(message)}"
 
 
 def _chat_extraire_escalade(texte: str) -> tuple[str, Optional[str]]:
@@ -5856,7 +5858,11 @@ async def _chat_agent_evenements(client_id: str, content: str, canal: str = "app
 
     url = f"{_WARDIAN_API_BASE}/api/v1/agents/{_WARDIAN_AGENT_ID}/messages"
     headers = {"Authorization": f"Bearer {_WARDIAN_API_KEY}", "Content-Type": "application/json"}
-    message = _chat_agent_message(content, canal)
+    import asyncio
+
+    # Bloc « Vos stations » (stations de CE client seulement), borné à 3 s, jamais bloquant.
+    bloc = await asyncio.to_thread(_etat_bloc_securise, client_id, content)
+    message = _chat_agent_message(content, canal, bloc_stations=bloc)
     conv_id = _chat_conv_get(client_id)
     texte = ""        # réponse complète de l'agent
     diffuse = ""      # texte (marqueurs retirés) déjà transmis au front
@@ -8300,6 +8306,463 @@ def client_contacts_supprimer(client_id: str, contact_id: int, request: Request)
     if not row:
         raise HTTPException(status_code=404, detail="Contact introuvable")
     return {"status": "success", "id": row[0]}
+
+
+# =============================================================================
+# ÉTAT DES STATIONS D'UN CLIENT — bloc « Vos stations » joint aux messages de
+# l'agent SAV (fil /chat). Design : docs/DESIGN_SAV_DONNEES.md (2026-12-11).
+#
+# Isolation : les stations viennent UNIQUEMENT de _rapport_stations(client_id),
+# le client du fil (route déjà fermée par _security_gate). L'agent Wardian n'a
+# aucun accès à la base : il ne voit que ce bloc. Rien ici ne lit une station
+# hors de cette liste (toutes les requêtes filtrent par nom_automate = ANY(...)),
+# sauf les repères du parc, agrégés et anonymes (médianes, aucun nom).
+#
+# Ne bloque jamais le chat : _etat_bloc_securise renvoie "" en cas d'erreur ou
+# au-delà de _ETAT_TIMEOUT_S secondes.
+# =============================================================================
+from concurrent.futures import ThreadPoolExecutor as _EtatPool
+
+_ETAT_LOGGER = logging.getLogger("etat_stations")
+_ETAT_TIMEOUT_S = 3.0
+_ETAT_CACHE_S = 300            # données par client
+_ETAT_PARC_CACHE_S = 3600      # repères du parc
+_ETAT_MUETTE_H = 6             # aucune mesure depuis 6 h : station muette
+_ETAT_DERIVE_RATIO = 1.5       # médiane 48 h > 1,5 x médiane 30 j : dérive de pression
+_ETAT_CUVE_DISC_MIN_PC = 10.0
+_ETAT_TEMP_VALIDE = (0.1, 60.0)  # °C ; brut = °C x 10
+_ETAT_MAX_DETAIL = 3
+_ETAT_MAX_CARACTERES = 6000
+_ETAT_PARC_RENVOI_MIN_M3 = 30.0
+
+_ETAT_CACHE: dict = {}
+_ETAT_PARC: dict = {}
+_ETAT_EXECUTEUR = _EtatPool(max_workers=4, thread_name_prefix="etat")
+
+
+def _etat_num(v):
+    return float(v) if isinstance(v, (int, float, decimal.Decimal)) else None
+
+
+def _etat_maintenant(noms: list, depuis: dt.datetime):
+    rows = _rapport_sql(
+        """
+        SELECT horodatage, ph, chlore_mv, temperature_deg, pression1_mbar, pression4_mbar,
+               pression5_mbar, hauteur_cuve_traitement_pc, hauteur_cuve_disconnection_pc,
+               conductivite_traitement, conductivite_renvoi
+        FROM   mesures
+        WHERE  nom_automate = ANY(%s) AND horodatage > %s
+        ORDER  BY horodatage DESC
+        LIMIT  1
+        """,
+        (noms, depuis),
+    )
+    if not rows:
+        return None
+    r = rows[0]
+    brut = {"ph": _etat_num(r[1]), "redox": _etat_num(r[2]), "temperature": _etat_num(r[3])}
+    ph = brut["ph"] / _RAPPORT_PH_ECHELLE if brut["ph"] else None
+    if ph is not None and not (_RAPPORT_PH_VALIDE[0] <= ph <= _RAPPORT_PH_VALIDE[1]):
+        ph = None
+    redox = brut["redox"] if brut["redox"] and 0 < brut["redox"] <= _RAPPORT_CHLORE_BRUT_MAX else None
+    temp = brut["temperature"] / 10.0 if brut["temperature"] else None
+    if temp is not None and not (_ETAT_TEMP_VALIDE[0] <= temp <= _ETAT_TEMP_VALIDE[1]):
+        temp = None
+    pos = lambda v: _etat_num(v) if _etat_num(v) is not None and _etat_num(v) >= 0 else None
+    return {
+        "horodatage": r[0], "ph": ph, "redox": redox, "temperature": temp,
+        "p1": pos(r[4]), "p4": pos(r[5]), "p5": pos(r[6]),
+        "cuve_traitement": pos(r[7]), "cuve_disconnexion": pos(r[8]),
+        "cond_traitement": pos(r[9]), "cond_renvoi": pos(r[10]),
+        "_bruts": brut,
+    }
+
+
+_ETAT_SQL_HORAIRE = """
+SELECT trim(nom_automate) AS nom,
+       max(rounded_timestamp) AS derniere_heure,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY avg_pression4)
+           FILTER (WHERE rounded_timestamp >= %(t48)s AND avg_pression4 > 0)           AS p4_48,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY avg_pression4)
+           FILTER (WHERE avg_pression4 > 0)                                             AS p4_30,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY avg_pression5)
+           FILTER (WHERE rounded_timestamp >= %(t48)s AND avg_pression5 > 0)           AS p5_48,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY avg_pression5)
+           FILTER (WHERE avg_pression5 > 0)                                             AS p5_30,
+       min(avg_ph) FILTER (WHERE rounded_timestamp >= %(t48)s
+                           AND avg_ph BETWEEN %(ph_lo)s AND %(ph_hi)s)                  AS ph_min48,
+       max(avg_ph) FILTER (WHERE rounded_timestamp >= %(t48)s
+                           AND avg_ph BETWEEN %(ph_lo)s AND %(ph_hi)s)                  AS ph_max48,
+       min(avg_chlore) FILTER (WHERE rounded_timestamp >= %(t48)s
+                               AND avg_chlore > 0 AND avg_chlore <= %(cl_max)s)          AS redox_min48,
+       max(avg_chlore) FILTER (WHERE rounded_timestamp >= %(t48)s
+                               AND avg_chlore > 0 AND avg_chlore <= %(cl_max)s)          AS redox_max48,
+       min(avg_hauteur_cuve_disconnection) FILTER (WHERE rounded_timestamp >= %(t48)s
+                                                   AND avg_hauteur_cuve_disconnection > 0) AS cuve_disc_min48
+FROM   mesures_aggregate
+WHERE  nom_automate = ANY(%(noms)s) AND rounded_timestamp >= %(t30)s
+GROUP  BY 1
+"""
+
+
+def _etat_horaire(stations: list, maintenant: dt.datetime) -> dict:
+    rows = _rapport_sql(_ETAT_SQL_HORAIRE, {
+        "noms": _rapport_noms_sql(stations), "t48": maintenant - dt.timedelta(hours=48),
+        "t30": maintenant - dt.timedelta(days=30),
+        "ph_lo": _RAPPORT_PH_VALIDE[0] * _RAPPORT_PH_ECHELLE, "ph_hi": _RAPPORT_PH_VALIDE[1] * _RAPPORT_PH_ECHELLE,
+        "cl_max": _RAPPORT_CHLORE_BRUT_MAX,
+    })
+    cles = ("derniere_heure", "p4_48", "p4_30", "p5_48", "p5_30", "ph_min48", "ph_max48",
+            "redox_min48", "redox_max48", "cuve_disc_min48")
+    out = {}
+    for r in rows:
+        d = dict(zip(cles, r[1:]))
+        for k in cles[1:]:
+            d[k] = _etat_num(d[k])
+        for k in ("ph_min48", "ph_max48"):
+            if d[k] is not None:
+                d[k] /= _RAPPORT_PH_ECHELLE
+        out[r[0]] = d
+    return out
+
+
+def _etat_j30(agregat: Optional[dict]) -> dict:
+    """Synthèse 30 jours à partir de _rapport_agregats (mêmes règles que le rapport mensuel)."""
+    if not agregat:
+        return {"heures": 0}
+    a = agregat
+    renvoi, adoucie, kwh = a["renvoi"], a["adoucie"], a["kwh"]
+    out = {
+        "heures": a["heures"], "couverture_pct": round(100.0 * a["heures"] / (30 * 24), 1),
+        "renvoi": renvoi, "adoucie": adoucie, "kwh": kwh,
+        "eau_fiable": _rapport_eau_fiable(renvoi, adoucie),
+        "heures_eau_ecartees": a["heures_eau_ecartees"],
+        "ph_pct_plage": round(100.0 * a["ph_n_plage"] / a["ph_n"]) if a["ph_n"] >= 0.5 * a["heures"] and a["ph_n"] else None,
+        "redox_pct_plage": round(100.0 * a["cl_n_plage"] / a["cl_n"]) if a["cl_n"] >= 0.5 * a["heures"] and a["cl_n"] else None,
+    }
+    out["taux_recyclage"] = round(100.0 * (renvoi - adoucie) / renvoi, 1) if out["eau_fiable"] else None
+    out["kwh_m3"] = round(kwh / renvoi, 2) if renvoi >= 1 and kwh > 0 else None
+    return out
+
+
+def _etat_m12(stations: list, maintenant: dt.datetime) -> dict:
+    debut = (maintenant.replace(day=1) - dt.timedelta(days=335)).replace(day=1).date()
+    rows = _rapport_sql(
+        """
+        SELECT trim(nom_automate), mois_debut, vol_renvoi_m3, vol_adoucie_m3, taux_recyclage, conso_kwh
+        FROM   donnees_annees
+        WHERE  nom_automate = ANY(%s) AND mois_debut >= %s
+        ORDER  BY 1, 2
+        """,
+        (_rapport_noms_sql(stations), debut),
+    )
+    out: dict = {}
+    for nom, mois, renvoi, adoucie, taux, kwh in rows:
+        out.setdefault(nom, []).append({"mois": mois, "renvoi": _etat_num(renvoi), "adoucie": _etat_num(adoucie),
+                                        "taux": _etat_num(taux), "kwh": _etat_num(kwh)})
+    return out
+
+
+def _etat_pannes(stations: list, maintenant: dt.datetime) -> dict:
+    rows = _rapport_sql(
+        """
+        SELECT trim(nom_automate), panne, probleme, date_debut, date_fin, cause, action_realisee
+        FROM   pannes
+        WHERE  trim(nom_automate) = ANY(%s)
+          AND  (date_fin IS NULL OR date_fin >= %s)
+        ORDER  BY (date_fin IS NULL) DESC, coalesce(date_fin, date_debut) DESC
+        """,
+        ([s["nom"] for s in stations], maintenant - dt.timedelta(days=90)),
+    )
+    out: dict = {}
+    for nom, panne, probleme, debut, fin, cause, action in rows:
+        lst = out.setdefault(nom, [])
+        if len(lst) < 4:
+            lst.append({"panne": panne or "", "probleme": probleme or "", "debut": debut, "fin": fin,
+                        "cause": cause or "", "action": action or ""})
+    return out
+
+
+def _etat_partie(nom: str, fn, *args, defaut=None):
+    """Partie secondaire du bloc : une erreur la retire sans faire échouer le reste."""
+    try:
+        return fn(*args)
+    except Exception as e:  # noqa: BLE001
+        _ETAT_LOGGER.warning("État des stations, partie %s indisponible : %s", nom, e)
+        return {} if defaut is None else defaut
+
+
+def _etat_donnees_client(client_id: str) -> list:
+    """Données brutes (validées) des stations du client, cache _ETAT_CACHE_S secondes."""
+    cle = (client_id or "").strip().lower()
+    if not cle:
+        return []
+    deja = _ETAT_CACHE.get(cle)
+    if deja and time.monotonic() - deja[0] < _ETAT_CACHE_S:
+        return deja[1]
+    stations = _rapport_stations(client_id)
+    if not stations:
+        _ETAT_CACHE[cle] = (time.monotonic(), [])
+        return []
+    maintenant = _rapport_maintenant()
+    horaire = _etat_horaire(stations, maintenant)
+    agregats = _rapport_agregats(stations, maintenant - dt.timedelta(days=30), maintenant)
+    m12 = _etat_partie("12 mois", _etat_m12, stations, maintenant)
+    pannes = _etat_partie("pannes", _etat_pannes, stations, maintenant)
+    out = []
+    for s in stations:
+        noms = sorted({s["nom"], *s["bruts"]})
+        actuel = _etat_maintenant(noms, maintenant - dt.timedelta(hours=_ETAT_MUETTE_H))
+        h = horaire.get(s["nom"], {})
+        out.append({
+            "nom": s["nom"], "lieu": s["lieu"],
+            "maintenant": actuel,
+            "muette_depuis": None if actuel else (h.get("derniere_heure") or dt.datetime.min),
+            "h48": h, "j30": _etat_j30(agregats.get(s["nom"])),
+            "m12": m12.get(s["nom"], []), "pannes": pannes.get(s["nom"], []),
+            "_maintenant_ref": maintenant,
+        })
+    _ETAT_CACHE[cle] = (time.monotonic(), out)
+    return out
+
+
+_ETAT_SQL_PARC = """
+WITH h AS (
+    SELECT trim(nom_automate) AS nom,
+           sum(compteur_eau_renvoi::numeric)  FILTER (WHERE ok) AS renvoi,
+           sum(compteur_eau_adoucie::numeric) FILTER (WHERE ok) AS adoucie,
+           sum(compteur_electrique::numeric)  FILTER (WHERE compteur_electrique BETWEEN 0 AND %(max_kwh)s) AS kwh
+    FROM  (SELECT *, COALESCE(compteur_eau_renvoi BETWEEN 0 AND %(max_m3)s
+                         AND compteur_eau_adoucie BETWEEN 0 AND %(max_m3)s, false) AS ok
+           FROM mesures_aggregate WHERE rounded_timestamp >= %(debut)s) q
+    GROUP BY 1
+), f AS (
+    SELECT * FROM h WHERE renvoi >= %(renvoi_min)s AND adoucie > 0 AND adoucie <= renvoi
+)
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY kwh / renvoi) FILTER (WHERE kwh > 0),
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY (renvoi - adoucie) / renvoi),
+       count(*)
+FROM   f
+"""
+
+
+def _etat_reperes_parc() -> dict:
+    """Repères anonymes du parc sur 30 jours (médianes, aucun nom), cache 1 h."""
+    if _ETAT_PARC and time.monotonic() - _ETAT_PARC["t"] < _ETAT_PARC_CACHE_S:
+        return _ETAT_PARC["v"]
+    rows = _rapport_sql(_ETAT_SQL_PARC, {
+        "debut": _rapport_maintenant() - dt.timedelta(days=30), "max_m3": _RAPPORT_MAX_M3_HEURE,
+        "max_kwh": _RAPPORT_MAX_KWH_HEURE, "renvoi_min": _ETAT_PARC_RENVOI_MIN_M3,
+    })
+    kwh, taux, n = rows[0] if rows else (None, None, 0)
+    v = {"kwh_m3_median": round(float(kwh), 2) if kwh is not None else None,
+         "taux_recyclage_median": round(100.0 * float(taux), 1) if taux is not None else None,
+         "stations": int(n or 0)}
+    _ETAT_PARC.update({"t": time.monotonic(), "v": v})
+    return v
+
+
+def _etat_capteurs_invalides(st: dict) -> list:
+    """Capteurs dont la dernière valeur est absente (0) ou hors plage physique."""
+    m = st.get("maintenant")
+    if not m:
+        return []
+    b = m["_bruts"]
+    out = []
+    if b["ph"] is not None and m["ph"] is None:
+        out.append("pH")
+    if b["redox"] is not None and m["redox"] is None:
+        out.append("redox")
+    if b["temperature"] is not None and m["temperature"] is None:
+        out.append("température")
+    return out
+
+
+def _etat_duree(depuis: dt.datetime, maintenant: dt.datetime) -> str:
+    h = int((maintenant - depuis).total_seconds() // 3600)
+    return f"{h} h" if h < 48 else f"{h // 24} jours"
+
+
+def _etat_constats(st: dict) -> list:
+    """Constats en phrases, calculés par règles (jamais par le LLM)."""
+    out = []
+    ref = st.get("_maintenant_ref") or _rapport_maintenant()
+    m, h, j = st.get("maintenant"), st.get("h48") or {}, st.get("j30") or {}
+    if m is None:
+        dep = st.get("muette_depuis")
+        if dep and dep != dt.datetime.min:
+            out.append(f"Station muette : aucune mesure reçue depuis le {dep:%d/%m à %Hh} "
+                       f"({_etat_duree(dep, ref)}). Aucune valeur actuelle connue.")
+        else:
+            out.append("Station muette : aucune mesure reçue sur les 30 derniers jours. Aucune valeur actuelle connue.")
+    for p in ("p4", "p5"):
+        v48, v30 = h.get(f"{p}_48"), h.get(f"{p}_30")
+        if v48 and v30 and v48 > _ETAT_DERIVE_RATIO * v30:
+            out.append(f"Pression {p.upper()} en hausse : médiane {_fr_nombre(v48)} mbar sur 48 h contre "
+                       f"{_fr_nombre(v30)} mbar sur 30 jours (x{_fr_nombre(v48 / v30, 1)}), "
+                       "signe possible d'encrassement ou de colmatage d'un filtre.")
+    if m:
+        if m["ph"] is not None and not (_RAPPORT_PH_MIN <= m["ph"] <= _RAPPORT_PH_MAX):
+            out.append(f"pH hors plage : {_fr_nombre(m['ph'], 2)} "
+                       f"(plage attendue {_fr_nombre(_RAPPORT_PH_MIN, 1)}–{_fr_nombre(_RAPPORT_PH_MAX, 1)}).")
+        if m["redox"] is not None and m["redox"] < _RAPPORT_REDOX_SEUIL_MV:
+            out.append(f"Désinfection insuffisante : redox {_fr_nombre(m['redox'])} mV "
+                       f"(seuil {_fr_nombre(_RAPPORT_REDOX_SEUIL_MV)} mV).")
+        if m["cuve_disconnexion"] is not None and m["cuve_disconnexion"] < _ETAT_CUVE_DISC_MIN_PC:
+            out.append(f"Cuve de disconnexion basse : {_fr_nombre(m['cuve_disconnexion'])} %.")
+    if j.get("heures"):
+        if j.get("ph_pct_plage") is not None and j["ph_pct_plage"] < _RAPPORT_QUALITE_MAUVAISE_PCT:
+            out.append(f"pH dans la plage seulement {j['ph_pct_plage']} % du temps sur 30 jours.")
+        if j.get("redox_pct_plage") is not None and j["redox_pct_plage"] < _RAPPORT_QUALITE_MAUVAISE_PCT:
+            out.append(f"Désinfection suffisante seulement {j['redox_pct_plage']} % du temps sur 30 jours.")
+        if j["renvoi"] <= 0:
+            out.append("Compteur d'eau renvoyée à zéro sur 30 jours : volumes non mesurables (compteur à vérifier).")
+        elif j["adoucie"] <= 0:
+            out.append("Compteur d'appoint (eau adoucie) à zéro : taux de recyclage non mesurable (compteur à vérifier).")
+        elif j["adoucie"] > j["renvoi"]:
+            out.append("Appoint supérieur à l'eau renvoyée : compteurs incohérents, taux de recyclage non fiable.")
+        if j.get("heures_eau_ecartees"):
+            out.append(f"{j['heures_eau_ecartees']} heure(s) de compteur d'eau écartée(s) sur 30 jours "
+                       "(valeur impossible : remise à zéro ou compteur défaillant).")
+    return out
+
+
+def _etat_cite(st: dict, question: str) -> bool:
+    q = (question or "").lower()
+    nom = st["nom"].lower()
+    courts = {nom, nom[:-2] if nom.endswith(".0") else nom}
+    if any(c and re.search(rf"(?<![\w.]){re.escape(c)}(?![\w])", q) for c in courts):
+        return True
+    lieu = (st.get("lieu") or "").strip().lower()
+    return bool(lieu) and lieu in q
+
+
+def _etat_texte_station(st: dict) -> str:
+    ref = st["_maintenant_ref"]
+    titre = f"Station {st['nom']}" + (f" — {st['lieu']}" if st.get("lieu") else "")
+    lignes = [titre]
+    m, h, j = st["maintenant"], st["h48"] or {}, st["j30"] or {}
+    if m:
+        age = max(int((ref - m["horodatage"]).total_seconds() // 60), 0)
+        vals = []
+        if m["ph"] is not None:
+            vals.append(f"pH {_fr_nombre(m['ph'], 2)}")
+        if m["redox"] is not None:
+            vals.append(f"redox {_fr_nombre(m['redox'])} mV")
+        if m["temperature"] is not None:
+            vals.append(f"température {_fr_nombre(m['temperature'], 1)} °C")
+        pres = " / ".join(f"{k.upper()} {_fr_nombre(m[k])}" for k in ("p1", "p4", "p5") if m[k])
+        if pres:
+            vals.append(f"pressions {pres} mbar")
+        if m["cuve_traitement"] is not None:
+            vals.append(f"cuve traitement {_fr_nombre(m['cuve_traitement'])} %")
+        if m["cuve_disconnexion"] is not None:
+            vals.append(f"cuve disconnexion {_fr_nombre(m['cuve_disconnexion'])} %")
+        if m["cond_traitement"] or m["cond_renvoi"]:
+            vals.append(f"conductivité traitement {_fr_nombre(m['cond_traitement'])} / renvoi "
+                        f"{_fr_nombre(m['cond_renvoi'])} µS/cm")
+        lignes.append(f"  Maintenant (mesure d'il y a {age} min) : " + (" · ".join(vals) or "aucune valeur exploitable"))
+    else:
+        lignes.append("  Maintenant : station muette, aucune valeur actuelle.")
+    t48 = []
+    for p in ("p4", "p5"):
+        if h.get(f"{p}_48"):
+            t48.append(f"{p.upper()} médiane {_fr_nombre(h[p + '_48'])} mbar (30 j : {_fr_nombre(h.get(p + '_30'))})")
+    if h.get("ph_min48") is not None:
+        t48.append(f"pH {_fr_nombre(h['ph_min48'], 2)}–{_fr_nombre(h['ph_max48'], 2)}")
+    if h.get("redox_min48") is not None:
+        t48.append(f"redox {_fr_nombre(h['redox_min48'])}–{_fr_nombre(h['redox_max48'])} mV")
+    if h.get("cuve_disc_min48") is not None:
+        t48.append(f"cuve disconnexion min {_fr_nombre(h['cuve_disc_min48'])} %")
+    if t48:
+        lignes.append("  48 h : " + " · ".join(t48))
+    if j.get("heures"):
+        t30 = [f"eau renvoyée {_fr_nombre(j['renvoi'])} m³"]
+        if j["eau_fiable"]:
+            t30.append(f"appoint {_fr_nombre(j['adoucie'])} m³ · taux de recyclage {_fr_nombre(j['taux_recyclage'], 1)} %")
+        if j.get("kwh_m3") is not None:
+            t30.append(f"{_fr_nombre(j['kwh_m3'], 1)} kWh/m³")
+        if j.get("ph_pct_plage") is not None:
+            t30.append(f"pH dans la plage {j['ph_pct_plage']} % du temps")
+        t30.append(f"données reçues {_fr_nombre(j['couverture_pct'])} % du temps")
+        lignes.append("  30 jours : " + " · ".join(t30))
+    if st["m12"]:
+        mois = []
+        for r in st["m12"][-12:]:
+            txt = f"{r['mois']:%m/%Y} {_fr_nombre(r['renvoi'])} m³"
+            if r["taux"] is not None and r["adoucie"]:
+                txt += f" ({_fr_nombre(100 * r['taux'])} %)"
+            mois.append(txt)
+        lignes.append("  Par mois (eau renvoyée, taux de recyclage) : " + " · ".join(mois))
+    for p in st["pannes"]:
+        if p["fin"] is None:
+            d = f" depuis le {p['debut']:%d/%m}" if p["debut"] else ""
+            lignes.append(f"  Panne en cours : « {p['panne']} »{d}" + (f" — {p['probleme']}" if p["probleme"] else ""))
+        else:
+            detail = " — ".join(x for x in (p["cause"], p["action"]) if x)
+            lignes.append(f"  Panne résolue le {p['fin']:%d/%m} : « {p['panne']} »" + (f" ({detail})" if detail else ""))
+    inval = _etat_capteurs_invalides(st)
+    if inval:
+        lignes.append("  Capteurs peu fiables (valeur absente ou impossible, masquée) : " + ", ".join(inval))
+    constats = _etat_constats(st)
+    if constats:
+        lignes.append("  Constats :")
+        lignes.extend(f"   - {c}" for c in constats)
+    else:
+        lignes.append("  Constats : rien d'anormal détecté par les règles automatiques.")
+    return "\n".join(lignes)
+
+
+def _etat_resume_station(st: dict) -> str:
+    lieu = f" ({st['lieu']})" if st.get("lieu") else ""
+    constats = _etat_constats(st)
+    if constats:
+        return f"- {st['nom']}{lieu} : {len(constats)} constat(s), dont : {constats[0]}"
+    return f"- {st['nom']}{lieu} : en ligne, rien d'anormal détecté."
+
+
+def _etat_bloc_client(client_id: str, question: str) -> str:
+    """Bloc texte « Vos stations » pour le client du fil, ou "" s'il n'a aucune station."""
+    donnees = _etat_donnees_client(client_id)
+    if not donnees:
+        return ""
+    cites = [s for s in donnees if _etat_cite(s, question)]
+    a_constat = [s for s in donnees if s not in cites and _etat_constats(s)]
+    reste = [s for s in donnees if s not in cites and s not in a_constat]
+    ordre = cites + a_constat + reste
+    detail, autres = ordre[:_ETAT_MAX_DETAIL], ordre[_ETAT_MAX_DETAIL:]
+    ref = donnees[0]["_maintenant_ref"]
+    parties = [
+        f"[VOS STATIONS — données Eaukey au {ref:%d/%m/%Y %H:%M} (heure de Paris), "
+        f"uniquement les stations de ce client ({len(donnees)}). "
+        "Sers-t'en pour répondre avec des faits ; ne recopie pas ce bloc tel quel.]",
+    ]
+    parties.extend(_etat_texte_station(s) for s in detail)
+    if autres:
+        parties.append("Autres stations du client (résumé) :\n" + "\n".join(_etat_resume_station(s) for s in autres))
+    parc = _etat_partie("repères parc", _etat_reperes_parc)
+    if parc.get("kwh_m3_median") is not None or parc.get("taux_recyclage_median") is not None:
+        rep = []
+        if parc.get("kwh_m3_median") is not None:
+            rep.append(f"consommation médiane {_fr_nombre(parc['kwh_m3_median'], 1)} kWh/m³")
+        if parc.get("taux_recyclage_median") is not None:
+            rep.append(f"taux de recyclage médian {_fr_nombre(parc['taux_recyclage_median'], 1)} %")
+        parties.append("Repères du parc Eaukey sur 30 jours (anonymes, toutes stations confondues) : " + " · ".join(rep))
+    parties.append("[FIN DE VOS STATIONS]")
+    texte = "\n\n".join(parties)
+    if len(texte) > _ETAT_MAX_CARACTERES:
+        texte = texte[: _ETAT_MAX_CARACTERES - 60].rsplit("\n", 1)[0] + "\n(… bloc tronqué)\n[FIN DE VOS STATIONS]"
+    return texte
+
+
+def _etat_bloc_securise(client_id: str, question: str) -> str:
+    """_etat_bloc_client borné à _ETAT_TIMEOUT_S ; toute erreur -> "" (le chat continue)."""
+    futur = _ETAT_EXECUTEUR.submit(_etat_bloc_client, client_id, question)
+    try:
+        return futur.result(timeout=_ETAT_TIMEOUT_S)
+    except Exception as e:  # noqa: BLE001 (TimeoutError compris)
+        _ETAT_LOGGER.warning("Bloc « Vos stations » indisponible (client %s) : %r", client_id, e)
+        return ""
 
 
 if __name__ == "__main__":
